@@ -1,20 +1,16 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
-  combineSalts,
-  commit,
-  randomSalt,
+  useFairRng,
   usePerPeerValue,
-  verifyReveal,
   type MeshConfig,
   type YRoom,
 } from "@baditaflorin/mesh-common";
 
 type Props = { room: YRoom | null; config: MeshConfig };
 
-type Phase = "idle" | "commit" | "reveal" | "done";
 type Player = { id: string; name: string };
-type Commitment = { hash: string };
-type Reveal = { salt: string };
+/** A spin lists who draws it, fixed when SPIN is pressed. */
+type Phase = { phase: "idle" } | { phase: "spin"; players: string[] };
 
 const NAME_KEY = (prefix: string) => `${prefix}:displayName`;
 
@@ -27,6 +23,13 @@ const SEED_DARES = [
   "wear something on your head for the next round",
   "buy the next round of drinks",
 ];
+
+/** Who the running spin is for, or null when idle. Anyone can write the doc, so check the shape. */
+function spinPlayers(value: unknown): string[] | null {
+  const spin = value as { phase?: unknown; players?: unknown } | undefined;
+  if (spin?.phase !== "spin" || !Array.isArray(spin.players)) return null;
+  return spin.players.filter((id): id is string => typeof id === "string");
+}
 
 export function Feature({ room, config }: Props) {
   if (!room) {
@@ -46,12 +49,8 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
   );
   const [draft, setDraft] = useState("");
   const [, rerender] = useState(0);
-  const [result, setResult] = useState<{ idx: number; option: string } | null>(null);
-  const saltRef = useRef("");
 
   const playersMap = usePerPeerValue<Player>(room, "players", { id: "", name: "" });
-  const commitsMap = usePerPeerValue<Commitment>(room, "commits", { hash: "" });
-  const revealsMap = usePerPeerValue<Reveal>(room, "reveals", { salt: "" });
 
   useEffect(() => {
     if (name) localStorage.setItem(NAME_KEY(config.storagePrefix), name);
@@ -59,7 +58,7 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
 
   useEffect(() => {
     const yOptions = room.doc.getArray<string>("options");
-    const yPhase = room.doc.getMap<{ phase: Phase }>("phase");
+    const yPhase = room.doc.getMap<Phase>("phase");
 
     // Seeds are rendered as a base layer (see `displayed` below) rather than
     // pushed into Yjs, so two peers racing on mount can never double-seed.
@@ -82,8 +81,8 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
   }, [room, name]);
 
   const yOptions = room.doc.getArray<string>("options");
-  const yPhase = room.doc.getMap<{ phase: Phase }>("phase");
-  const phase: Phase = yPhase.get("current")?.phase ?? "idle";
+  const yPhase = room.doc.getMap<Phase>("phase");
+  const spinning = spinPlayers(yPhase.get("current"));
 
   const players: Player[] = playersMap.entries
     .map(([, p]) => p)
@@ -93,46 +92,14 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
   // Every peer renders the same merged list (no race-prone Yjs seeding).
   const options = [...SEED_DARES, ...userAdded];
 
-  useEffect(() => {
-    if (phase !== "commit") return;
-    if (commitsMap.valueOf(room.peerId) !== undefined) return;
-    const salt = randomSalt();
-    saltRef.current = salt;
-    void commit("", salt).then(({ hash }) => commitsMap.setMy({ hash }));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase, room.peerId]);
-
-  useEffect(() => {
-    if (phase !== "reveal") return;
-    if (revealsMap.valueOf(room.peerId) !== undefined) return;
-    if (!saltRef.current) return;
-    revealsMap.setMy({ salt: saltRef.current });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase, room.peerId]);
-
-  useEffect(() => {
-    if (phase !== "reveal" && phase !== "done") return;
-    if (players.length === 0 || options.length === 0) return;
-    if (!players.every((p) => revealsMap.valueOf(p.id) !== undefined)) return;
-    if (!players.every((p) => commitsMap.valueOf(p.id) !== undefined)) return;
-    void (async () => {
-      for (const p of players) {
-        const c = commitsMap.valueOf(p.id)?.hash ?? "";
-        const r = revealsMap.valueOf(p.id)?.salt ?? "";
-        if (!(await verifyReveal(c, { salt: r, payload: "" }))) {
-          console.error(`[dare-wheel] bad commit from ${p.id}`);
-          return;
-        }
-      }
-      const salts = players.map((p) => revealsMap.valueOf(p.id)!.salt);
-      const seed = combineSalts(salts);
-      const idx = Math.floor(seed * options.length) % options.length;
-      const option = options[idx] ?? "";
-      setResult({ idx, option });
-      if (phase === "reveal") yPhase.set("current", { phase: "done" });
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase, players.length, options.length]);
+  // The dare list is part of the round's key, so every phone's commitment is
+  // bound to it: editing the list starts another draw, it can't re-read this one.
+  const rng = useFairRng(room, JSON.stringify(["dare-wheel", options]), {
+    peerIds: spinning ?? [],
+  });
+  // A phone left out of the spin had no say in the draw, so it shows no result.
+  const inSpin = spinning?.includes(room.peerId) ?? false;
+  const option = inSpin ? rng.pick(options) : null;
 
   const addOption = () => {
     const t = draft.trim();
@@ -145,26 +112,12 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
   const spin = () => {
     if (players.length < 1 || options.length < 2) return;
     room.doc.transact(() => {
-      room.doc.getMap<Commitment>("commits").clear();
-      room.doc.getMap<Reveal>("reveals").clear();
-      yPhase.set("current", { phase: "commit" });
+      rng.rerollRound(); // every phone draws a fresh salt
+      yPhase.set("current", { phase: "spin", players: players.map((p) => p.id) });
     });
-    setResult(null);
   };
 
-  const allCommitted =
-    players.length > 0 && players.every((p) => commitsMap.valueOf(p.id) !== undefined);
-  const advance = () => yPhase.set("current", { phase: "reveal" });
-
-  const reset = () => {
-    room.doc.transact(() => {
-      room.doc.getMap<Commitment>("commits").clear();
-      room.doc.getMap<Reveal>("reveals").clear();
-      yPhase.set("current", { phase: "idle" });
-    });
-    setResult(null);
-    saltRef.current = "";
-  };
+  const reset = () => yPhase.set("current", { phase: "idle" });
 
   return (
     <div className="dw-screen">
@@ -183,7 +136,7 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
         </p>
       </header>
 
-      {phase === "idle" && (
+      {spinning === null && (
         <>
           <ul className="dw-options">
             {options.map((opt, i) => {
@@ -225,35 +178,30 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
         </>
       )}
 
-      {phase === "commit" && (
+      {inSpin && option === null && (
         <div className="dw-card">
           <p>committing entropy…</p>
+          <p className="dw-help">waiting for all {spinning?.length} phones in this spin</p>
+        </div>
+      )}
+
+      {option !== null && (
+        <div className="dw-card dw-result">
+          <p className="dw-result-tag">the wheel says</p>
+          <p className="dw-result-big">{option}</p>
           <p className="dw-help">
-            {commitsMap.size}/{players.length} sealed
+            picked from {options.length} options · drawn together by {spinning?.length} phone
+            {spinning?.length === 1 ? "" : "s"}
           </p>
-          <button type="button" disabled={!allCommitted} onClick={advance}>
-            all sealed → reveal
+          <button type="button" onClick={reset}>
+            new spin
           </button>
         </div>
       )}
 
-      {phase === "reveal" && (
+      {spinning !== null && !inSpin && (
         <div className="dw-card">
-          <p>revealing…</p>
-          <p className="dw-help">
-            {revealsMap.size}/{players.length} revealed
-          </p>
-        </div>
-      )}
-
-      {phase === "done" && result && (
-        <div className="dw-card dw-result">
-          <p className="dw-result-tag">the wheel says</p>
-          <p className="dw-result-big">{result.option}</p>
-          <p className="dw-help">
-            picked deterministically from {options.length} options · seed combined from{" "}
-            {players.length} player salts
-          </p>
+          <p>this spin started without you</p>
           <button type="button" onClick={reset}>
             new spin
           </button>

@@ -28,19 +28,29 @@ test("adding a dare on A appears on B", async ({ browser, baseURL }) => {
   }
 });
 
-test("spin button enters commit phase visible on both peers", async ({ browser, baseURL }) => {
+test("a new spin clears the result on both peers and draws again", async ({ browser, baseURL }) => {
   const { a, b, cleanup } = await openTwoPeers(browser, baseURL ?? "", { storagePrefix });
   try {
-    await a.getByRole("button", { name: /SPIN/i }).click();
-    await expect(a.getByText(/committing entropy/i)).toBeVisible();
-    await expect(b.getByText(/committing entropy/i)).toBeVisible();
+    await expect(a.locator(".dw-status")).toContainText("2 players");
+    await expect(b.locator(".dw-status")).toContainText("2 players");
+    for (const [spinner, other] of [
+      [a, b],
+      [b, a],
+    ] as const) {
+      await spinner.getByRole("button", { name: /SPIN/i }).click();
+      await expect(a.locator(".dw-result-big")).toBeVisible();
+      await expect(b.locator(".dw-result-big")).toBeVisible();
+      await other.getByRole("button", { name: "new spin" }).click();
+      await expect(a.getByRole("button", { name: /SPIN/i })).toBeVisible();
+      await expect(b.getByRole("button", { name: /SPIN/i })).toBeVisible();
+    }
   } finally {
     await cleanup();
   }
 });
 
 // The headline claim is "fair group wheel-spin via commit-reveal — everyone
-// sees the SAME result". This drives the full commit→reveal→done flow with two
+// sees the SAME result". This drives a full spin with two
 // peers and asserts BOTH land on the exact same dare. It fails on any code that
 // computes the result from a non-shared seed (e.g. a local RNG), or that only
 // shows the result on the spinning peer.
@@ -55,14 +65,8 @@ test("a full commit-reveal spin yields the IDENTICAL result on both peers", asyn
     await expect(a.locator(".dw-status")).toContainText("2 players");
     await expect(b.locator(".dw-status")).toContainText("2 players");
 
-    // A spins → both enter commit. Each peer auto-commits its salt.
+    // A spins; each phone commits and reveals on its own.
     await a.getByRole("button", { name: /SPIN/i }).click();
-    await expect(a.getByText(/committing entropy/i)).toBeVisible();
-    await expect(b.getByText(/committing entropy/i)).toBeVisible();
-
-    // Wait until both salts are sealed (2/2), then advance to reveal.
-    await expect(a.locator(".dw-card .dw-help")).toContainText("2/2 sealed");
-    await a.getByRole("button", { name: /all sealed → reveal/i }).click();
 
     // The shared, deterministic result must render on BOTH peers…
     await expect(a.locator(".dw-result-big")).toBeVisible();
